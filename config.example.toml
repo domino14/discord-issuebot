@@ -21,6 +21,31 @@ dry_run = false              # true = search and draft, but never write to GitHu
 extra_instructions = """
 """
 
+# Where reports from each Discord channel usually belong: a strong default, not a rule (the
+# agent still reads the report, and goes elsewhere only when it clearly belongs elsewhere).
+# Keys are channel names (without #) or channel IDs; threads use their parent channel.
+# "*" covers every other channel and emailed reports. Values are repo keys from below.
+[channel_repos]
+solvers = ["macondo"]
+aerolith = ["webolith", "word_db_server"]
+"*" = ["liwords"]
+
+# Optional: email or forward bug reports (with screenshots) to a mailbox the bot checks, and
+# it replies by email. Reply to its email to answer a question or correct it.
+# Password goes in .env as EMAIL_PASSWORD. See the README for setting up a Gmail mailbox.
+[email]
+enabled = false
+address = "your-issuebot@gmail.com"      # the bot's own mailbox, not yours
+allowed_senders = ["you@example.com"]     # the only addresses it will act on
+# imap_host = "imap.gmail.com"            # defaults are Gmail's
+# smtp_host = "smtp.gmail.com"
+# smtp_port = 587
+# poll_seconds = 60
+# The receiving server whose Authentication-Results header proves the sender is genuine.
+# Gmail: "mx.google.com"; Fastmail: "mx.messagingengine.com" (check a received email's headers).
+# auth_server = "mx.google.com"
+# allow_pr = false                        # may an emailed request ask Claude Code for a PR?
+
 # One section per repo the bot may file into. The key (liwords, macondo, ...) is how the
 # agent names it; the description is how it decides where a report belongs.
 # These are examples: check the owner/repo names before using.

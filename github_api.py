@@ -5,6 +5,9 @@ from __future__ import annotations
 import httpx
 
 API = "https://api.github.com"
+# Hidden line added to every issue the bot files, so it can tell its own issues apart
+# (they are all filed with the maintainer's token, so the author doesn't say).
+BOT_MARKER = "<!-- filed-by: discord-issuebot -->"
 
 
 def _clip(text: str | None, limit: int) -> str:
@@ -73,7 +76,7 @@ class GitHub:
     async def create_issue(self, full_name: str, title: str, body: str, labels: list[str]) -> dict:
         if self.dry_run:
             return {"number": 0, "url": f"https://github.com/{full_name}/issues/DRY-RUN"}
-        payload = {"title": title, "body": body}
+        payload = {"title": title, "body": f"{body}\n\n{BOT_MARKER}"}
         if labels:
             payload["labels"] = labels
         issue = await self._req("POST", f"/repos/{full_name}/issues", json=payload)
@@ -86,3 +89,20 @@ class GitHub:
             "POST", f"/repos/{full_name}/issues/{number}/comments", json={"body": body}
         )
         return {"url": c["html_url"]}
+
+    async def filed_by_bot(self, full_name: str, number: int) -> tuple[bool, str]:
+        """Returns (whether the bot filed this issue, its state)."""
+        issue = await self._req("GET", f"/repos/{full_name}/issues/{number}")
+        if "pull_request" in issue:
+            return False, issue["state"]
+        return BOT_MARKER in (issue.get("body") or ""), issue["state"]
+
+    async def close_issue(self, full_name: str, number: int) -> dict:
+        if self.dry_run:
+            return {"url": f"https://github.com/{full_name}/issues/{number}#DRY-RUN-closed"}
+        issue = await self._req(
+            "PATCH",
+            f"/repos/{full_name}/issues/{number}",
+            json={"state": "closed", "state_reason": "not_planned"},
+        )
+        return {"url": issue["html_url"], "state": issue["state"]}

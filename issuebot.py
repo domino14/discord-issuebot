@@ -11,12 +11,12 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass, field
 
 import discord
 from anthropic import AsyncAnthropic
 
-from agent import Request, run_triage
+from agent import Request, Session, repo_hint, run_triage
+from attachments import Collector
 from config import Config, load_config
 from github_api import GitHub
 
@@ -29,14 +29,6 @@ MAX_LINKS = 3
 LINK_CONTEXT_MESSAGES = 5  # messages before a linked report, for context
 
 
-@dataclass
-class Session:
-    req: Request
-    transcript: list[dict]
-    updated: float = field(default_factory=time.time)
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
 def strip_mentions(text: str, *ids: int) -> str:
     """Remove mentions of the bot's user (<@id>) or its role (<@&id>)."""
     alts = "|".join(str(i) for i in ids)
@@ -45,7 +37,8 @@ def strip_mentions(text: str, *ids: int) -> str:
 
 def describe(m: discord.Message) -> str:
     parts = [m.content or ""]
-    parts += [f"[attachment: {a.url}]" for a in m.attachments]
+    # Filenames only: Discord's attachment URLs are signed and expire, so they'd be dead links.
+    parts += [f"[attachment: {a.filename}]" for a in m.attachments]
     parts += [f"[embed: {e.title or ''} {e.url or ''}]".strip() for e in m.embeds if e.title or e.url]
     body = "\n".join(p for p in parts if p).strip() or "(no text)"
     return f"{m.author.display_name}: {body}"
@@ -60,6 +53,14 @@ def chunk(text: str, limit: int = 1900) -> list[str]:
         text = text[cut:].lstrip("\n")
     out.append(text)
     return out
+
+
+def channel_hint(cfg: Config, channel) -> str:
+    """The channel default for a message in `channel`; threads count as their parent."""
+    parent = channel.parent if isinstance(channel, discord.Thread) and channel.parent else None
+    base = parent or channel
+    ids = [base.id] + ([channel.id] if parent else [])
+    return repo_hint(cfg, getattr(base, "name", "") or "", *ids)
 
 
 def thread_name(text: str) -> str:
@@ -78,8 +79,18 @@ class IssueBot(discord.Client):
         self.claude = AsyncAnthropic(api_key=cfg.anthropic_api_key)
         self.gh = GitHub(cfg.github_token, dry_run=cfg.dry_run)
         self.sessions: dict[int, Session] = {}  # Discord thread id -> conversation
+        self.email_task: asyncio.Task | None = None
+
+    async def setup_hook(self):
+        if self.cfg.email:
+            from email_intake import EmailIntake
+
+            intake = EmailIntake(self.cfg, self.claude, self.gh)
+            self.email_task = asyncio.create_task(intake.run(), name="email-intake")
 
     async def close(self):
+        if self.email_task:
+            self.email_task.cancel()
         await self.gh.close()
         await super().close()
 
@@ -144,8 +155,12 @@ class IssueBot(discord.Client):
         except discord.HTTPException as e:
             return None, f"Discord error {e.status}"
 
-    async def _gather_context(self, message: discord.Message) -> tuple[str, str]:
-        """Returns (context for the agent, text of the reported message for the thread name)."""
+    async def _gather_context(
+        self, message: discord.Message
+    ) -> tuple[str, list[dict], discord.Message | None]:
+        """Returns (context for the agent, attachment content blocks, the first reported
+        message). Attachments are read from the tagging message, the replied-to message and
+        linked messages, not from general channel history."""
         reported: list[discord.Message] = []
         instruction = self._strip(message) or "(no extra instructions)"
         sections = [f"Maintainer's request:\n{instruction}"]
@@ -185,7 +200,11 @@ class IssueBot(discord.Client):
         ]
         if history:
             sections.append("Recent channel messages, oldest first:\n" + "\n".join(reversed(history)))
-        return "\n\n".join(sections), (reported[0].content if reported else "")
+
+        files = Collector()
+        for m in [message, *reported]:
+            await files.add_message(m)
+        return "\n\n".join(sections), files.content(), (reported[0] if reported else None)
 
     async def _reply_target(self, message: discord.Message, name_hint: str = ""):
         """Use the current thread, or open one off the tagged message for the conversation."""
@@ -202,14 +221,19 @@ class IssueBot(discord.Client):
 
     async def _start(self, message: discord.Message):
         await self._react(message, "👀")
-        context_text, reported_text = await self._gather_context(message)
+        context_text, attachments, reported = await self._gather_context(message)
+        # A linked report counts by the channel it was posted in, not where you tagged the bot.
+        source = reported.channel if reported is not None else message.channel
         req = Request(
             requester_name=message.author.display_name,
             requester_id=message.author.id,
             jump_url=message.jump_url,
             context_text=context_text,
+            attachments=attachments,
+            can_request_pr=message.author.id in self.cfg.pr_user_ids,
+            repo_hint=channel_hint(self.cfg, source),
         )
-        target = await self._reply_target(message, reported_text)
+        target = await self._reply_target(message, reported.content if reported else "")
         session = Session(req=req, transcript=[])
         async with session.lock:
             ok = await self._run(target, session)
@@ -218,9 +242,13 @@ class IssueBot(discord.Client):
         await self._react(message, "✅" if ok else "⚠️")
 
     async def _continue(self, message: discord.Message, session: Session):
-        followup = self._strip(message)
-        if not followup:
+        text = self._strip(message)
+        files = Collector()
+        await files.add_message(message)
+        blocks = files.content()
+        if not text and not blocks:
             return
+        followup = [{"type": "text", "text": text or "(see attachments)"}, *blocks] if blocks else text
         async with session.lock:
             await self._run(message.channel, session, followup=followup)
 
