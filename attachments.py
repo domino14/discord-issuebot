@@ -117,12 +117,17 @@ def parse_email(raw: bytes) -> tuple[str, list[tuple[str, str, bytes]]]:
 
 def normalize_image(media_type: str, data: bytes) -> tuple[str, bytes, tuple[int, int] | None]:
     """With Pillow: rotate phone photos upright, shrink oversized images, convert formats the
-    API doesn't take. Returns (media_type, data, (width, height) or None if unknown)."""
+    API doesn't take. Returns (media_type, data, (width, height) or None if unknown).
+
+    The type comes from the image itself: the API refuses a request whose image isn't the type
+    it's labeled as, and Discord and mail programs sometimes label a PNG as a JPEG."""
     if Image is None:
         return media_type, data, None
     try:
         with Image.open(io.BytesIO(data)) as im:
             size = im.size
+            # MPO is a JPEG with extra pictures after the first one, from some phones
+            media_type = "image/jpeg" if im.format == "MPO" else im.get_format_mimetype() or media_type
             if getattr(im, "is_animated", False) and media_type in IMAGE_TYPES:
                 return media_type, data, size
             rotated = im.getexif().get(0x0112, 1) not in (0, 1)
